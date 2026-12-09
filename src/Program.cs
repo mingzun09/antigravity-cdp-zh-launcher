@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -17,7 +18,12 @@ namespace AntigravityHansLauncher
 {
     internal static class Program
     {
+        private const string AppVersion = "v1.0.1";
+        private const string ReleasesPageUrl = "https://github.com/mingzun09/antigravity-cdp-zh-launcher/releases";
+        private const string LatestReleaseApiUrl = "https://api.github.com/repos/mingzun09/antigravity-cdp-zh-launcher/releases/latest";
+        private const string BridgeBindingName = "__antigravityHansBridge";
         private const int DefaultPort = 58321;
+
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
         private static readonly Regex SwarmHostRegex = new Regex(@"^swarm--swarm_board-[a-z0-9]{1,16}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly HashSet<string> LoopbackHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -25,11 +31,14 @@ namespace AntigravityHansLauncher
             "127.0.0.1", "localhost", "::1", "[::1]"
         };
 
+        private static volatile bool _exitRequested = false;
+
         [STAThread]
         private static int Main(string[] args)
         {
             Console.OutputEncoding = Encoding.UTF8;
-            Console.Title = "Antigravity 无损中文启动器 (CDP)";
+            Console.Title = "Antigravity 无损中文启动器 (" + AppVersion + ")";
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
 
             int port = DefaultPort;
             foreach (string arg in args)
@@ -67,7 +76,7 @@ namespace AntigravityHansLauncher
 
             Console.ForegroundColor = ConsoleColor.Cyan;
             Console.WriteLine("==========================================");
-            Console.WriteLine("  Antigravity 无损中文启动器 (CDP 实时汉化)");
+            Console.WriteLine("  Antigravity 无损中文启动器 " + AppVersion);
             Console.WriteLine("  安全准则: 不修改任何官方文件与数字签名");
             Console.WriteLine("==========================================");
             Console.ResetColor();
@@ -122,69 +131,445 @@ namespace AntigravityHansLauncher
             }
 
             Console.ForegroundColor = ConsoleColor.Green;
-            Console.WriteLine("[就绪] 已连接 127.0.0.1:" + port + "，正在守护全界面中文显示。");
+            Console.WriteLine("[就绪] 已连接 127.0.0.1:" + port + "，正在守护全界面中文显示（含版本检查桥接）。");
             Console.ResetColor();
             Console.WriteLine("[提示] 请保持此窗口开启（可最小化）；关闭 Antigravity 后本程序会自动退出。");
 
-            var injectedIds = new HashSet<string>(StringComparer.Ordinal);
+            var pageBridges = new ConcurrentDictionary<string, TargetBridge>(StringComparer.Ordinal);
+            var swarmInjected = new HashSet<string>(StringComparer.Ordinal);
             int missCount = 0;
 
-            while (true)
+            try
             {
-                List<Dictionary<string, object>> targets = TryFetchTargets(port);
-                if (targets != null)
+                while (!_exitRequested)
                 {
-                    missCount = 0;
-                    foreach (var target in targets)
+                    List<Dictionary<string, object>> targets = TryFetchTargets(port);
+                    if (targets != null)
                     {
-                        string id = GetStr(target, "id");
-                        string type = GetStr(target, "type");
-                        string url = GetStr(target, "url");
-                        string title = GetStr(target, "title");
-                        string wsUrl = GetStr(target, "webSocketDebuggerUrl");
+                        missCount = 0;
+                        var activePageIds = new HashSet<string>(StringComparer.Ordinal);
 
-                        if ((string.IsNullOrEmpty(type) || type == "page") && IsLoopbackTarget(url))
+                        foreach (var target in targets)
                         {
-                            try
+                            string id = GetStr(target, "id");
+                            string type = GetStr(target, "type");
+                            string url = GetStr(target, "url");
+                            string title = GetStr(target, "title");
+                            string wsUrl = GetStr(target, "webSocketDebuggerUrl");
+
+                            if ((string.IsNullOrEmpty(type) || type == "page") && IsLoopbackTarget(url))
                             {
-                                bool didInject = await EnsureInjectedAsync(wsUrl, port, mainOverlay, false);
-                                if (didInject && injectedIds.Add(id))
+                                activePageIds.Add(id);
+                                TargetBridge existing;
+                                if (!pageBridges.TryGetValue(id, out existing) || !existing.IsAlive)
                                 {
-                                    Console.WriteLine("[汉化] 已注入主界面: " + (string.IsNullOrEmpty(title) ? "Antigravity" : title));
-                                }
-                            }
-                            catch { }
-                        }
-                        else if (!string.IsNullOrEmpty(swarmOverlay))
-                        {
-                            string swarmHost = MatchSwarmHost(type, url);
-                            if (swarmHost != null)
-                            {
-                                try
-                                {
-                                    string wrapped = WrapSwarmSource(swarmOverlay, swarmHost);
-                                    bool didInject = await EnsureInjectedAsync(wsUrl, port, wrapped, true);
-                                    if (didInject && injectedIds.Add(id))
+                                    if (existing != null) existing.Dispose();
+                                    if (ValidateWsUrl(wsUrl, port))
                                     {
-                                        Console.WriteLine("[汉化] 已注入 Swarm 面板: " + swarmHost);
+                                        var bridge = new TargetBridge(id, string.IsNullOrEmpty(title) ? "Antigravity" : title, wsUrl, mainOverlay);
+                                        if (await bridge.StartAsync())
+                                        {
+                                            pageBridges[id] = bridge;
+                                        }
+                                        else
+                                        {
+                                            bridge.Dispose();
+                                        }
                                     }
                                 }
-                                catch { }
+                            }
+                            else if (!string.IsNullOrEmpty(swarmOverlay))
+                            {
+                                string swarmHost = MatchSwarmHost(type, url);
+                                if (swarmHost != null && !swarmInjected.Contains(id))
+                                {
+                                    try
+                                    {
+                                        string wrapped = WrapSwarmSource(swarmOverlay, swarmHost);
+                                        if (await InjectOnceAsync(wsUrl, port, wrapped))
+                                        {
+                                            swarmInjected.Add(id);
+                                            Console.WriteLine("[汉化] 已注入 Swarm 面板: " + swarmHost);
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+
+                        foreach (var key in new List<string>(pageBridges.Keys))
+                        {
+                            if (!activePageIds.Contains(key))
+                            {
+                                TargetBridge removed;
+                                if (pageBridges.TryRemove(key, out removed))
+                                {
+                                    removed.Dispose();
+                                }
                             }
                         }
                     }
+                    else
+                    {
+                        missCount++;
+                        if (missCount >= 4 && Process.GetProcessesByName("Antigravity").Length == 0)
+                        {
+                            Console.WriteLine("[退出] 检测到 Antigravity 已关闭，汉化守护结束。");
+                            break;
+                        }
+                    }
+
+                    await Task.Delay(1500);
+                }
+            }
+            finally
+            {
+                foreach (var bridge in pageBridges.Values)
+                {
+                    bridge.Dispose();
+                }
+            }
+        }
+
+        private sealed class TargetBridge : IDisposable
+        {
+            private readonly string _id;
+            private readonly string _title;
+            private readonly string _wsUrl;
+            private readonly string _overlaySource;
+            private readonly ClientWebSocket _ws = new ClientWebSocket();
+            private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+            private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+            private readonly ConcurrentDictionary<int, TaskCompletionSource<Dictionary<string, object>>> _pending =
+                new ConcurrentDictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
+            private int _nextId = 1;
+            private volatile bool _alive = false;
+
+            public bool IsAlive { get { return _alive && _ws.State == WebSocketState.Open; } }
+
+            public TargetBridge(string id, string title, string wsUrl, string overlaySource)
+            {
+                _id = id;
+                _title = title;
+                _wsUrl = wsUrl;
+                _overlaySource = overlaySource;
+            }
+
+            public async Task<bool> StartAsync()
+            {
+                try
+                {
+                    using (var connectCts = new CancellationTokenSource(5000))
+                    {
+                        await _ws.ConnectAsync(new Uri(_wsUrl), connectCts.Token);
+                    }
+                    _alive = true;
+                    var _ = Task.Run((Func<Task>)ReceiveLoopAsync);
+
+                    await SendCommandAsync("Runtime.enable", new Dictionary<string, object>());
+                    await SendCommandAsync("Runtime.addBinding", new Dictionary<string, object>
+                    {
+                        { "name", BridgeBindingName }
+                    });
+
+                    await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
+                    {
+                        { "expression", "window.__antigravityHansVersion = " + Json.Serialize(AppVersion) + ";" },
+                        { "returnByValue", false }
+                    });
+
+                    var check = await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
+                    {
+                        { "expression", "window.__antigravityZhPatchInstalled === true && window.__observedDocument === document" },
+                        { "returnByValue", true }
+                    });
+
+                    var innerResult = GetDict(check, "result");
+                    bool alreadyInstalled = innerResult != null && innerResult.ContainsKey("value") && Equals(innerResult["value"], true);
+
+                    if (!alreadyInstalled)
+                    {
+                        await SendCommandAsync("Page.enable", new Dictionary<string, object>());
+                        await SendCommandAsync("Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
+                        {
+                            { "source", "window.__antigravityHansVersion = " + Json.Serialize(AppVersion) + ";\n" + _overlaySource }
+                        });
+                        await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
+                        {
+                            { "expression", _overlaySource },
+                            { "awaitPromise", false },
+                            { "returnByValue", false }
+                        });
+                        Console.WriteLine("[汉化] 已注入主界面并启用版本检查桥接: " + _title);
+                    }
+                    else
+                    {
+                        // Re-probe bridge if overlay was already injected before launcher reconnected
+                        await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
+                        {
+                            { "expression", "window.__antigravityHansBridgeAvailable = true; window.__antigravityHansVersion = " + Json.Serialize(AppVersion) + ";" },
+                            { "returnByValue", false }
+                        });
+                        Console.WriteLine("[桥接] 已接管已汉化主界面: " + _title);
+                    }
+                    return true;
+                }
+                catch
+                {
+                    _alive = false;
+                    return false;
+                }
+            }
+
+            private async Task ReceiveLoopAsync()
+            {
+                var buffer = new byte[65536];
+                try
+                {
+                    while (!_cts.IsCancellationRequested && _ws.State == WebSocketState.Open)
+                    {
+                        using (var ms = new MemoryStream())
+                        {
+                            WebSocketReceiveResult result;
+                            do
+                            {
+                                result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
+                                if (result.MessageType == WebSocketMessageType.Close)
+                                {
+                                    _alive = false;
+                                    return;
+                                }
+                                ms.Write(buffer, 0, result.Count);
+                            } while (!result.EndOfMessage);
+
+                            string text = Encoding.UTF8.GetString(ms.ToArray());
+                            var msg = Json.Deserialize<Dictionary<string, object>>(text);
+                            if (msg == null) continue;
+
+                            if (msg.ContainsKey("id"))
+                            {
+                                int msgId = Convert.ToInt32(msg["id"]);
+                                TaskCompletionSource<Dictionary<string, object>> tcs;
+                                if (_pending.TryRemove(msgId, out tcs))
+                                {
+                                    if (msg.ContainsKey("error"))
+                                    {
+                                        tcs.TrySetException(new InvalidOperationException(Json.Serialize(msg["error"])));
+                                    }
+                                    else
+                                    {
+                                        tcs.TrySetResult(GetDict(msg, "result") ?? new Dictionary<string, object>());
+                                    }
+                                }
+                            }
+                            else if (GetStr(msg, "method") == "Runtime.bindingCalled")
+                            {
+                                var p = GetDict(msg, "params");
+                                if (p != null && GetStr(p, "name") == BridgeBindingName)
+                                {
+                                    string payload = GetStr(p, "payload");
+                                    var __ = Task.Run((Func<Task>)(() => HandleBridgeCallAsync(payload)));
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    _alive = false;
+                }
+            }
+
+            private async Task HandleBridgeCallAsync(string payload)
+            {
+                string reqId = "";
+                string action = "";
+                try
+                {
+                    var req = Json.Deserialize<Dictionary<string, object>>(payload);
+                    reqId = GetStr(req, "id");
+                    action = GetStr(req, "action");
+                }
+                catch
+                {
+                    return;
+                }
+                if (string.IsNullOrEmpty(reqId)) return;
+
+                Dictionary<string, object> response;
+                if (action == "getStatus")
+                {
+                    response = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "mode", "dynamic" },
+                        { "version", AppVersion },
+                        { "appName", "Antigravity" }
+                    };
+                }
+                else if (action == "checkUpdate")
+                {
+                    response = CheckLatestRelease();
+                }
+                else if (action == "exit" || action == "exitAndRestore")
+                {
+                    response = new Dictionary<string, object> { { "ok", true } };
+                    _exitRequested = true;
                 }
                 else
                 {
-                    missCount++;
-                    if (missCount >= 4 && Process.GetProcessesByName("Antigravity").Length == 0)
+                    response = new Dictionary<string, object>
                     {
-                        Console.WriteLine("[退出] 检测到 Antigravity 已关闭，汉化守护结束。");
-                        break;
-                    }
+                        { "ok", false },
+                        { "error", "不支持的桥接操作: " + action }
+                    };
                 }
 
-                await Task.Delay(1500);
+                try
+                {
+                    string js = "if (typeof window.__antigravityHansBridgeResolve === 'function') window.__antigravityHansBridgeResolve(" +
+                                Json.Serialize(reqId) + ", " + Json.Serialize(response) + ");";
+                    await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
+                    {
+                        { "expression", js },
+                        { "returnByValue", false }
+                    });
+                }
+                catch { }
+            }
+
+            private async Task<Dictionary<string, object>> SendCommandAsync(string method, Dictionary<string, object> parameters)
+            {
+                int id = Interlocked.Increment(ref _nextId);
+                var tcs = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pending[id] = tcs;
+
+                string payload = Json.Serialize(new Dictionary<string, object>
+                {
+                    { "id", id },
+                    { "method", method },
+                    { "params", parameters }
+                });
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+
+                await _sendLock.WaitAsync(_cts.Token);
+                try
+                {
+                    await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts.Token);
+                }
+                finally
+                {
+                    _sendLock.Release();
+                }
+
+                using (var timeoutCts = new CancellationTokenSource(8000))
+                using (timeoutCts.Token.Register(() => tcs.TrySetCanceled()))
+                {
+                    return await tcs.Task;
+                }
+            }
+
+            public void Dispose()
+            {
+                _alive = false;
+                try { _cts.Cancel(); } catch { }
+                try { _ws.Dispose(); } catch { }
+                try { _sendLock.Dispose(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
+        }
+
+        private static Dictionary<string, object> CheckLatestRelease()
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(LatestReleaseApiUrl);
+                req.Method = "GET";
+                req.UserAgent = "Antigravity-Hans-Launcher/" + AppVersion;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var stream = resp.GetResponseStream())
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    string body = reader.ReadToEnd();
+                    var data = Json.Deserialize<Dictionary<string, object>>(body);
+                    string latestTag = GetStr(data, "tag_name");
+                    string htmlUrl = GetStr(data, "html_url");
+                    if (string.IsNullOrEmpty(htmlUrl)) htmlUrl = ReleasesPageUrl;
+
+                    bool hasUpdate = !string.IsNullOrEmpty(latestTag) && CompareVersions(latestTag, AppVersion) > 0;
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "currentVersion", AppVersion },
+                        { "latestVersion", string.IsNullOrEmpty(latestTag) ? AppVersion : latestTag },
+                        { "hasUpdate", hasUpdate },
+                        { "canSelfUpdate", false },
+                        { "selfUpdateReason", "点击下方发布页下载最新单文件覆盖即可完成更新。" },
+                        { "releaseUrl", htmlUrl }
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "currentVersion", AppVersion },
+                    { "releaseUrl", ReleasesPageUrl },
+                    { "error", ex.Message }
+                };
+            }
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            int[] va = ParseVersionParts(a);
+            int[] vb = ParseVersionParts(b);
+            for (int i = 0; i < 3; i++)
+            {
+                if (va[i] != vb[i]) return va[i].CompareTo(vb[i]);
+            }
+            return 0;
+        }
+
+        private static int[] ParseVersionParts(string v)
+        {
+            int[] parts = new int[3];
+            if (string.IsNullOrWhiteSpace(v)) return parts;
+            string clean = v.Trim().TrimStart('v', 'V');
+            int dash = clean.IndexOf('-');
+            if (dash >= 0) clean = clean.Substring(0, dash);
+            string[] split = clean.Split('.');
+            for (int i = 0; i < 3 && i < split.Length; i++)
+            {
+                int val;
+                if (int.TryParse(split[i], out val)) parts[i] = val;
+            }
+            return parts;
+        }
+
+        private static async Task<bool> InjectOnceAsync(string wsUrl, int port, string source)
+        {
+            if (!ValidateWsUrl(wsUrl, port)) return false;
+
+            using (var ws = new ClientWebSocket())
+            using (var cts = new CancellationTokenSource(8000))
+            {
+                await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
+                var payload = Json.Serialize(new Dictionary<string, object>
+                {
+                    { "id", 1 },
+                    { "method", "Runtime.evaluate" },
+                    { "params", new Dictionary<string, object> { { "expression", source }, { "returnByValue", false } } }
+                });
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cts.Token);
+                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+                return true;
             }
         }
 
@@ -193,7 +578,6 @@ namespace AntigravityHansLauncher
         /// </summary>
         private static string FindAntigravityExecutable()
         {
-            // 1. Check currently running Antigravity process
             foreach (Process proc in Process.GetProcessesByName("Antigravity"))
             {
                 try
@@ -204,7 +588,6 @@ namespace AntigravityHansLauncher
                 catch { }
             }
 
-            // 2. Check dynamic environment-based install paths
             var candidates = new List<string>();
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -234,11 +617,9 @@ namespace AntigravityHansLauncher
                 if (File.Exists(candidate)) return candidate;
             }
 
-            // 3. Check Windows Registry (App Paths & Uninstall keys)
             string fromReg = FindFromRegistry();
             if (!string.IsNullOrEmpty(fromReg) && File.Exists(fromReg)) return fromReg;
 
-            // 4. Fallback: ask user via standard Windows file picker
             Console.WriteLine("[提示] 未在默认目录找到 Antigravity.exe，请在弹窗中手动选择 Antigravity.exe...");
             using (var dialog = new OpenFileDialog())
             {
@@ -349,8 +730,7 @@ namespace AntigravityHansLauncher
                 using (var reader = new StreamReader(stream, Encoding.UTF8))
                 {
                     string body = reader.ReadToEnd();
-                    var list = Json.Deserialize<List<Dictionary<string, object>>>(body);
-                    return list;
+                    return Json.Deserialize<List<Dictionary<string, object>>>(body);
                 }
             }
             catch
@@ -400,105 +780,6 @@ namespace AntigravityHansLauncher
                    LoopbackHosts.Contains(uri.Host) &&
                    uri.Port == port &&
                    uri.AbsolutePath.StartsWith("/devtools/page/", StringComparison.Ordinal);
-        }
-
-        private static async Task<bool> EnsureInjectedAsync(string wsUrl, int port, string source, bool isSwarm)
-        {
-            if (!ValidateWsUrl(wsUrl, port)) return false;
-
-            using (var ws = new ClientWebSocket())
-            using (var cts = new CancellationTokenSource(8000))
-            {
-                await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
-                int id = 1;
-
-                var check = await CdpSendAsync(ws, id++, "Runtime.evaluate", new Dictionary<string, object>
-                {
-                    { "expression", "window.__antigravityZhPatchInstalled === true && window.__observedDocument === document" },
-                    { "returnByValue", true }
-                }, cts.Token);
-
-                var innerResult = GetDict(check, "result");
-                if (innerResult != null && innerResult.ContainsKey("value") && Equals(innerResult["value"], true))
-                {
-                    await CloseSafeAsync(ws);
-                    return false;
-                }
-
-                if (!isSwarm)
-                {
-                    await CdpSendAsync(ws, id++, "Page.enable", new Dictionary<string, object>(), cts.Token);
-                    await CdpSendAsync(ws, id++, "Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
-                    {
-                        { "source", source }
-                    }, cts.Token);
-                }
-
-                await CdpSendAsync(ws, id++, "Runtime.evaluate", new Dictionary<string, object>
-                {
-                    { "expression", source },
-                    { "awaitPromise", false },
-                    { "returnByValue", false }
-                }, cts.Token);
-
-                await CloseSafeAsync(ws);
-                return true;
-            }
-        }
-
-        private static async Task<Dictionary<string, object>> CdpSendAsync(
-            ClientWebSocket ws, int id, string method, Dictionary<string, object> parameters, CancellationToken token)
-        {
-            string payload = Json.Serialize(new Dictionary<string, object>
-            {
-                { "id", id },
-                { "method", method },
-                { "params", parameters }
-            });
-            byte[] bytes = Encoding.UTF8.GetBytes(payload);
-            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
-
-            var buffer = new byte[65536];
-            while (true)
-            {
-                using (var ms = new MemoryStream())
-                {
-                    WebSocketReceiveResult result;
-                    do
-                    {
-                        result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
-                        if (result.MessageType == WebSocketMessageType.Close)
-                        {
-                            throw new IOException("CDP WebSocket closed.");
-                        }
-                        ms.Write(buffer, 0, result.Count);
-                    } while (!result.EndOfMessage);
-
-                    string text = Encoding.UTF8.GetString(ms.ToArray());
-                    var msg = Json.Deserialize<Dictionary<string, object>>(text);
-                    if (msg == null || !msg.ContainsKey("id")) continue;
-                    int msgId = Convert.ToInt32(msg["id"]);
-                    if (msgId != id) continue;
-
-                    if (msg.ContainsKey("error"))
-                    {
-                        throw new InvalidOperationException("CDP error: " + Json.Serialize(msg["error"]));
-                    }
-                    return GetDict(msg, "result") ?? new Dictionary<string, object>();
-                }
-            }
-        }
-
-        private static async Task CloseSafeAsync(ClientWebSocket ws)
-        {
-            try
-            {
-                if (ws.State == WebSocketState.Open)
-                {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
-                }
-            }
-            catch { }
         }
 
         private static string ReadEmbeddedResource(string name)
