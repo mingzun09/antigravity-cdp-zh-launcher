@@ -2,10 +2,12 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -18,7 +20,8 @@ namespace AntigravityHansLauncher
 {
     internal static class Program
     {
-        private const string AppVersion = "v1.0.1";
+        private const string AppVersion = "v1.1.0";
+        private const string RepoHomeUrl = "https://github.com/mingzun09/antigravity-cdp-zh-launcher";
         private const string ReleasesPageUrl = "https://github.com/mingzun09/antigravity-cdp-zh-launcher/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/mingzun09/antigravity-cdp-zh-launcher/releases/latest";
         private const string BridgeBindingName = "__antigravityHansBridge";
@@ -31,14 +34,12 @@ namespace AntigravityHansLauncher
             "127.0.0.1", "localhost", "::1", "[::1]"
         };
 
-        private static volatile bool _exitRequested = false;
-
         [STAThread]
         private static int Main(string[] args)
         {
-            Console.OutputEncoding = Encoding.UTF8;
-            Console.Title = "Antigravity 无损中文启动器 (" + AppVersion + ")";
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
 
             int port = DefaultPort;
             foreach (string arg in args)
@@ -53,181 +54,363 @@ namespace AntigravityHansLauncher
                 }
             }
 
-            try
+            bool createdNew;
+            using (var mutex = new Mutex(true, @"Local\AntigravityHansLauncher_" + port, out createdNew))
             {
-                RunAsync(port).GetAwaiter().GetResult();
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine("[错误] " + ex.Message);
-                Console.ResetColor();
-                Console.WriteLine("按任意键退出...");
-                Console.ReadKey(true);
-                return 1;
+                if (!createdNew)
+                {
+                    MessageBox.Show(
+                        "Antigravity 无损中文守护已在后台运行中。\n如需管理或退出，请右键点击桌面右下角系统托盘图标。",
+                        "Antigravity 中文汉化守护",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return 0;
+                }
+
+                try
+                {
+                    using (var ctx = new TrayLauncherContext(port))
+                    {
+                        Application.Run(ctx);
+                    }
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        "启动失败：" + ex.Message,
+                        "Antigravity 中文汉化启动器",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    return 1;
+                }
             }
         }
 
-        private static async Task RunAsync(int port)
+        private sealed class TrayLauncherContext : ApplicationContext
         {
-            string mainOverlay = ReadEmbeddedResource("antigravity-hans-overlay.js");
-            string swarmOverlay = ReadEmbeddedResourceOptional("swarm-overlay.js");
+            private readonly int _port;
+            private readonly NotifyIcon _trayIcon;
+            private readonly ToolStripMenuItem _statusItem;
+            private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
+            private bool _balloonShown = false;
+            private bool _disposed = false;
 
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine("==========================================");
-            Console.WriteLine("  Antigravity 无损中文启动器 " + AppVersion);
-            Console.WriteLine("  安全准则: 不修改任何官方文件与数字签名");
-            Console.WriteLine("==========================================");
-            Console.ResetColor();
-
-            List<Dictionary<string, object>> initialTargets = TryFetchTargets(port);
-            if (initialTargets == null)
+            public TrayLauncherContext(int port)
             {
-                string exePath = FindAntigravityExecutable();
-                if (string.IsNullOrEmpty(exePath))
-                {
-                    throw new InvalidOperationException("未找到 Antigravity.exe，请确认本机已安装 Antigravity。");
-                }
-                Console.WriteLine("[定位] 已识别客户端路径: " + exePath);
+                _port = port;
 
-                Process[] running = Process.GetProcessesByName("Antigravity");
-                if (running.Length > 0)
-                {
-                    Console.WriteLine("[提示] 检测到 Antigravity 正在运行（未开启调试端口），正在请求安全关闭后重启...");
-                    foreach (Process proc in running)
-                    {
-                        try { proc.CloseMainWindow(); } catch { }
-                    }
-                    bool exited = WaitForProcessExit("Antigravity", 12000);
-                    if (!exited)
-                    {
-                        throw new InvalidOperationException("等待现有 Antigravity 窗口退出超时，请手动保存并关闭所有 Antigravity 窗口后重试。");
-                    }
-                }
+                Icon appIcon = LoadAppIcon();
+                _statusItem = new ToolStripMenuItem("状态：正在启动 Antigravity...") { Enabled = false };
+                var activateItem = new ToolStripMenuItem("显示 Antigravity 窗口", null, (s, e) => ActivateAntigravityWindow());
+                var repoItem = new ToolStripMenuItem("打开 GitHub 项目主页", null, (s, e) => OpenUrl(RepoHomeUrl));
+                var exitItem = new ToolStripMenuItem("退出汉化守护（保留客户端运行）", null, (s, e) => RequestShutdown());
 
-                Console.WriteLine("[启动] 正在以本地调试模式启动 Antigravity (127.0.0.1:" + port + ")...");
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = exePath,
-                    Arguments = "--remote-debugging-port=" + port,
-                    UseShellExecute = false
-                });
+                var menu = new ContextMenuStrip();
+                menu.Items.Add(_statusItem);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(activateItem);
+                menu.Items.Add(repoItem);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(exitItem);
 
-                bool ready = false;
-                for (int i = 0; i < 40; i++)
+                _trayIcon = new NotifyIcon
                 {
-                    await Task.Delay(500);
-                    if (TryFetchTargets(port) != null)
-                    {
-                        ready = true;
-                        break;
-                    }
-                }
-                if (!ready)
-                {
-                    throw new TimeoutException("等待本地 CDP 调试端口 127.0.0.1:" + port + " 就绪超时。");
-                }
+                    Icon = appIcon,
+                    Text = TruncateTrayTip("Antigravity 中文汉化守护 " + AppVersion),
+                    ContextMenuStrip = menu,
+                    Visible = true
+                };
+                _trayIcon.DoubleClick += (s, e) => ShowStatusBalloon();
+
+                Task.Run((Func<Task>)WatchLoopAsync);
             }
 
-            Console.ForegroundColor = ConsoleColor.Green;
-            Console.WriteLine("[就绪] 已连接 127.0.0.1:" + port + "，正在守护全界面中文显示（含版本检查桥接）。");
-            Console.ResetColor();
-            Console.WriteLine("[提示] 请保持此窗口开启（可最小化）；关闭 Antigravity 后本程序会自动退出。");
-
-            var pageBridges = new ConcurrentDictionary<string, TargetBridge>(StringComparer.Ordinal);
-            var swarmInjected = new HashSet<string>(StringComparer.Ordinal);
-            int missCount = 0;
-
-            try
+            private void UpdateStatus(string statusText, bool showReadyBalloon)
             {
-                while (!_exitRequested)
+                if (_disposed || _shutdownCts.IsCancellationRequested) return;
+                try
                 {
-                    List<Dictionary<string, object>> targets = TryFetchTargets(port);
-                    if (targets != null)
+                    if (_trayIcon.ContextMenuStrip != null && _trayIcon.ContextMenuStrip.IsHandleCreated)
                     {
-                        missCount = 0;
-                        var activePageIds = new HashSet<string>(StringComparer.Ordinal);
-
-                        foreach (var target in targets)
+                        _trayIcon.ContextMenuStrip.BeginInvoke((Action)(() =>
                         {
-                            string id = GetStr(target, "id");
-                            string type = GetStr(target, "type");
-                            string url = GetStr(target, "url");
-                            string title = GetStr(target, "title");
-                            string wsUrl = GetStr(target, "webSocketDebuggerUrl");
-
-                            if ((string.IsNullOrEmpty(type) || type == "page") && IsLoopbackTarget(url))
+                            if (_disposed) return;
+                            _statusItem.Text = statusText;
+                            if (showReadyBalloon && !_balloonShown)
                             {
-                                activePageIds.Add(id);
-                                TargetBridge existing;
-                                if (!pageBridges.TryGetValue(id, out existing) || !existing.IsAlive)
-                                {
-                                    if (existing != null) existing.Dispose();
-                                    if (ValidateWsUrl(wsUrl, port))
-                                    {
-                                        var bridge = new TargetBridge(id, string.IsNullOrEmpty(title) ? "Antigravity" : title, wsUrl, mainOverlay);
-                                        if (await bridge.StartAsync())
-                                        {
-                                            pageBridges[id] = bridge;
-                                        }
-                                        else
-                                        {
-                                            bridge.Dispose();
-                                        }
-                                    }
-                                }
+                                _balloonShown = true;
+                                _trayIcon.ShowBalloonTip(
+                                    2500,
+                                    "Antigravity 无损中文已就绪",
+                                    "全界面汉化运行中；托盘与客户端相互独立，关闭守护不会退出客户端。",
+                                    ToolTipIcon.Info);
                             }
-                            else if (!string.IsNullOrEmpty(swarmOverlay))
-                            {
-                                string swarmHost = MatchSwarmHost(type, url);
-                                if (swarmHost != null && !swarmInjected.Contains(id))
-                                {
-                                    try
-                                    {
-                                        string wrapped = WrapSwarmSource(swarmOverlay, swarmHost);
-                                        if (await InjectOnceAsync(wsUrl, port, wrapped))
-                                        {
-                                            swarmInjected.Add(id);
-                                            Console.WriteLine("[汉化] 已注入 Swarm 面板: " + swarmHost);
-                                        }
-                                    }
-                                    catch { }
-                                }
-                            }
-                        }
-
-                        foreach (var key in new List<string>(pageBridges.Keys))
-                        {
-                            if (!activePageIds.Contains(key))
-                            {
-                                TargetBridge removed;
-                                if (pageBridges.TryRemove(key, out removed))
-                                {
-                                    removed.Dispose();
-                                }
-                            }
-                        }
+                        }));
                     }
                     else
                     {
-                        missCount++;
-                        if (missCount >= 4 && Process.GetProcessesByName("Antigravity").Length == 0)
+                        _statusItem.Text = statusText;
+                        if (showReadyBalloon && !_balloonShown)
                         {
-                            Console.WriteLine("[退出] 检测到 Antigravity 已关闭，汉化守护结束。");
-                            break;
+                            _balloonShown = true;
+                            _trayIcon.ShowBalloonTip(
+                                2500,
+                                "Antigravity 无损中文已就绪",
+                                "全界面汉化运行中；托盘与客户端相互独立，关闭守护不会退出客户端。",
+                                ToolTipIcon.Info);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            private void ShowStatusBalloon()
+            {
+                if (_disposed) return;
+                _trayIcon.ShowBalloonTip(
+                    2500,
+                    "Antigravity 中文汉化守护 " + AppVersion,
+                    _statusItem.Text + "\n右键点击图标可退出守护（不会关闭 Antigravity）。",
+                    ToolTipIcon.Info);
+            }
+
+            private void RequestShutdown()
+            {
+                if (_disposed) return;
+                _shutdownCts.Cancel();
+                ExitThreadSafe();
+            }
+
+            private void ExitThreadSafe()
+            {
+                if (_disposed) return;
+                try
+                {
+                    if (_trayIcon.ContextMenuStrip != null && _trayIcon.ContextMenuStrip.IsHandleCreated)
+                    {
+                        _trayIcon.ContextMenuStrip.BeginInvoke((Action)(() =>
+                        {
+                            _trayIcon.Visible = false;
+                            ExitThread();
+                        }));
+                        return;
+                    }
+                }
+                catch { }
+
+                try { _trayIcon.Visible = false; } catch { }
+                ExitThread();
+            }
+
+            private void ShowErrorAndExit(string message)
+            {
+                try
+                {
+                    MessageBox.Show(
+                        message,
+                        "Antigravity 中文汉化启动器",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+                catch { }
+                RequestShutdown();
+            }
+
+            private async Task WatchLoopAsync()
+            {
+                string mainOverlay;
+                string swarmOverlay;
+                try
+                {
+                    mainOverlay = ReadEmbeddedResource("antigravity-hans-overlay.js");
+                    swarmOverlay = ReadEmbeddedResourceOptional("swarm-overlay.js");
+                }
+                catch (Exception ex)
+                {
+                    ShowErrorAndExit("加载内置汉化脚本失败：" + ex.Message);
+                    return;
+                }
+
+                List<Dictionary<string, object>> initialTargets = TryFetchTargets(_port);
+                if (initialTargets == null)
+                {
+                    string exePath = FindAntigravityExecutableOnSta();
+                    if (string.IsNullOrEmpty(exePath))
+                    {
+                        ShowErrorAndExit("未找到 Antigravity.exe，请确认本机已安装 Antigravity。");
+                        return;
+                    }
+
+                    Process[] running = Process.GetProcessesByName("Antigravity");
+                    if (running.Length > 0)
+                    {
+                        UpdateStatus("状态：正在安全重启 Antigravity...", false);
+                        foreach (Process proc in running)
+                        {
+                            try { proc.CloseMainWindow(); } catch { }
+                        }
+                        bool exited = WaitForProcessExit("Antigravity", 12000, _shutdownCts.Token);
+                        if (_shutdownCts.IsCancellationRequested) return;
+                        if (!exited)
+                        {
+                            ShowErrorAndExit("等待现有 Antigravity 窗口退出超时。\n请手动保存并关闭所有 Antigravity 窗口后重新双击启动器。");
+                            return;
                         }
                     }
 
-                    await Task.Delay(1500);
+                    UpdateStatus("状态：正在以调试模式启动客户端...", false);
+                    try
+                    {
+                        LaunchDetachedProcess(exePath, "--remote-debugging-port=" + _port);
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowErrorAndExit("启动 Antigravity.exe 失败：" + ex.Message);
+                        return;
+                    }
+
+                    bool ready = false;
+                    for (int i = 0; i < 40 && !_shutdownCts.IsCancellationRequested; i++)
+                    {
+                        await Task.Delay(500, _shutdownCts.Token).ContinueWith(_ => { });
+                        if (_shutdownCts.IsCancellationRequested) return;
+                        if (TryFetchTargets(_port) != null)
+                        {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    if (!ready)
+                    {
+                        ShowErrorAndExit("等待本地 CDP 调试端口 127.0.0.1:" + _port + " 就绪超时。");
+                        return;
+                    }
+                }
+
+                UpdateStatus("状态：已注入汉化 (127.0.0.1:" + _port + ")", true);
+
+                var pageBridges = new ConcurrentDictionary<string, TargetBridge>(StringComparer.Ordinal);
+                var swarmInjected = new HashSet<string>(StringComparer.Ordinal);
+                int missCount = 0;
+
+                try
+                {
+                    while (!_shutdownCts.IsCancellationRequested)
+                    {
+                        List<Dictionary<string, object>> targets = TryFetchTargets(_port);
+                        if (targets != null)
+                        {
+                            missCount = 0;
+                            var activePageIds = new HashSet<string>(StringComparer.Ordinal);
+
+                            foreach (var target in targets)
+                            {
+                                if (_shutdownCts.IsCancellationRequested) break;
+
+                                string id = GetStr(target, "id");
+                                string type = GetStr(target, "type");
+                                string url = GetStr(target, "url");
+                                string title = GetStr(target, "title");
+                                string wsUrl = GetStr(target, "webSocketDebuggerUrl");
+
+                                if ((string.IsNullOrEmpty(type) || type == "page") && IsLoopbackTarget(url))
+                                {
+                                    activePageIds.Add(id);
+                                    TargetBridge existing;
+                                    if (!pageBridges.TryGetValue(id, out existing) || !existing.IsAlive)
+                                    {
+                                        if (existing != null) existing.Dispose();
+                                        if (ValidateWsUrl(wsUrl, _port))
+                                        {
+                                            var bridge = new TargetBridge(
+                                                id,
+                                                string.IsNullOrEmpty(title) ? "Antigravity" : title,
+                                                wsUrl,
+                                                mainOverlay,
+                                                () => RequestShutdown());
+                                            if (await bridge.StartAsync())
+                                            {
+                                                pageBridges[id] = bridge;
+                                                UpdateStatus("状态：已汉化守护 (127.0.0.1:" + _port + ")", true);
+                                            }
+                                            else
+                                            {
+                                                bridge.Dispose();
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (!string.IsNullOrEmpty(swarmOverlay))
+                                {
+                                    string swarmHost = MatchSwarmHost(type, url);
+                                    if (swarmHost != null && !swarmInjected.Contains(id))
+                                    {
+                                        try
+                                        {
+                                            string wrapped = WrapSwarmSource(swarmOverlay, swarmHost);
+                                            if (await InjectOnceAsync(wsUrl, _port, wrapped))
+                                            {
+                                                swarmInjected.Add(id);
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+
+                            foreach (var key in new List<string>(pageBridges.Keys))
+                            {
+                                if (!activePageIds.Contains(key))
+                                {
+                                    TargetBridge removed;
+                                    if (pageBridges.TryRemove(key, out removed))
+                                    {
+                                        removed.Dispose();
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            missCount++;
+                            if (missCount >= 4 && Process.GetProcessesByName("Antigravity").Length == 0)
+                            {
+                                ExitThreadSafe();
+                                break;
+                            }
+                        }
+
+                        try
+                        {
+                            await Task.Delay(1500, _shutdownCts.Token);
+                        }
+                        catch (TaskCanceledException)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    foreach (var bridge in pageBridges.Values)
+                    {
+                        bridge.Dispose();
+                    }
                 }
             }
-            finally
+
+            protected override void Dispose(bool disposing)
             {
-                foreach (var bridge in pageBridges.Values)
+                if (!_disposed && disposing)
                 {
-                    bridge.Dispose();
+                    _disposed = true;
+                    try { _shutdownCts.Cancel(); } catch { }
+                    try { _trayIcon.Visible = false; } catch { }
+                    try { _trayIcon.Dispose(); } catch { }
+                    try { _shutdownCts.Dispose(); } catch { }
                 }
+                base.Dispose(disposing);
             }
         }
 
@@ -237,6 +420,7 @@ namespace AntigravityHansLauncher
             private readonly string _title;
             private readonly string _wsUrl;
             private readonly string _overlaySource;
+            private readonly Action _onExitRequested;
             private readonly ClientWebSocket _ws = new ClientWebSocket();
             private readonly CancellationTokenSource _cts = new CancellationTokenSource();
             private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
@@ -247,12 +431,13 @@ namespace AntigravityHansLauncher
 
             public bool IsAlive { get { return _alive && _ws.State == WebSocketState.Open; } }
 
-            public TargetBridge(string id, string title, string wsUrl, string overlaySource)
+            public TargetBridge(string id, string title, string wsUrl, string overlaySource, Action onExitRequested)
             {
                 _id = id;
                 _title = title;
                 _wsUrl = wsUrl;
                 _overlaySource = overlaySource;
+                _onExitRequested = onExitRequested;
             }
 
             public async Task<bool> StartAsync()
@@ -300,17 +485,14 @@ namespace AntigravityHansLauncher
                             { "awaitPromise", false },
                             { "returnByValue", false }
                         });
-                        Console.WriteLine("[汉化] 已注入主界面并启用版本检查桥接: " + _title);
                     }
                     else
                     {
-                        // Re-probe bridge if overlay was already injected before launcher reconnected
                         await SendCommandAsync("Runtime.evaluate", new Dictionary<string, object>
                         {
                             { "expression", "window.__antigravityHansBridgeAvailable = true; window.__antigravityHansVersion = " + Json.Serialize(AppVersion) + ";" },
                             { "returnByValue", false }
                         });
-                        Console.WriteLine("[桥接] 已接管已汉化主界面: " + _title);
                     }
                     return true;
                 }
@@ -397,6 +579,7 @@ namespace AntigravityHansLauncher
                 if (string.IsNullOrEmpty(reqId)) return;
 
                 Dictionary<string, object> response;
+                bool triggerExit = false;
                 if (action == "getStatus")
                 {
                     response = new Dictionary<string, object>
@@ -414,7 +597,7 @@ namespace AntigravityHansLauncher
                 else if (action == "exit" || action == "exitAndRestore")
                 {
                     response = new Dictionary<string, object> { { "ok", true } };
-                    _exitRequested = true;
+                    triggerExit = true;
                 }
                 else
                 {
@@ -436,6 +619,11 @@ namespace AntigravityHansLauncher
                     });
                 }
                 catch { }
+
+                if (triggerExit && _onExitRequested != null)
+                {
+                    _onExitRequested();
+                }
             }
 
             private async Task<Dictionary<string, object>> SendCommandAsync(string method, Dictionary<string, object> parameters)
@@ -477,6 +665,162 @@ namespace AntigravityHansLauncher
                 try { _sendLock.Dispose(); } catch { }
                 try { _cts.Dispose(); } catch { }
             }
+        }
+
+        #region Win32 Detached Process Launch & Window Helpers
+
+        private const uint DETACHED_PROCESS = 0x00000008;
+        private const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+        private const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+        private const int SW_RESTORE = 9;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessW(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        /// <summary>
+        /// Starts Antigravity.exe as an independent detached process so closing or killing this launcher never terminates Antigravity.
+        /// </summary>
+        private static void LaunchDetachedProcess(string exePath, string arguments)
+        {
+            var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)) };
+            PROCESS_INFORMATION pi;
+            var cmdLine = new StringBuilder("\"" + exePath + "\" " + arguments);
+            string workDir = Path.GetDirectoryName(exePath);
+
+            uint flagsWithBreakaway = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
+            bool ok = CreateProcessW(
+                exePath,
+                cmdLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                flagsWithBreakaway,
+                IntPtr.Zero,
+                workDir,
+                ref si,
+                out pi);
+
+            if (!ok)
+            {
+                // Fallback without CREATE_BREAKAWAY_FROM_JOB if the parent job forbids breakaway.
+                cmdLine = new StringBuilder("\"" + exePath + "\" " + arguments);
+                ok = CreateProcessW(
+                    exePath,
+                    cmdLine,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                    IntPtr.Zero,
+                    workDir,
+                    ref si,
+                    out pi);
+            }
+
+            if (!ok)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException("CreateProcessW 错误码: " + err);
+            }
+
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+
+        private static void ActivateAntigravityWindow()
+        {
+            foreach (Process proc in Process.GetProcessesByName("Antigravity"))
+            {
+                try
+                {
+                    if (proc.MainWindowHandle != IntPtr.Zero)
+                    {
+                        ShowWindow(proc.MainWindowHandle, SW_RESTORE);
+                        SetForegroundWindow(proc.MainWindowHandle);
+                        return;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void OpenUrl(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        #endregion
+
+        private static Icon LoadAppIcon()
+        {
+            try
+            {
+                Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (exeIcon != null) return exeIcon;
+            }
+            catch { }
+            return SystemIcons.Application;
+        }
+
+        private static string TruncateTrayTip(string tip)
+        {
+            if (string.IsNullOrEmpty(tip)) return "";
+            return tip.Length <= 63 ? tip : tip.Substring(0, 63);
         }
 
         private static Dictionary<string, object> CheckLatestRelease()
@@ -573,10 +917,7 @@ namespace AntigravityHansLauncher
             }
         }
 
-        /// <summary>
-        /// Dynamically locates Antigravity.exe across running processes, environment paths, registry, and user selection.
-        /// </summary>
-        private static string FindAntigravityExecutable()
+        private static string FindAntigravityExecutableOnSta()
         {
             foreach (Process proc in Process.GetProcessesByName("Antigravity"))
             {
@@ -620,18 +961,23 @@ namespace AntigravityHansLauncher
             string fromReg = FindFromRegistry();
             if (!string.IsNullOrEmpty(fromReg) && File.Exists(fromReg)) return fromReg;
 
-            Console.WriteLine("[提示] 未在默认目录找到 Antigravity.exe，请在弹窗中手动选择 Antigravity.exe...");
-            using (var dialog = new OpenFileDialog())
+            string selected = null;
+            var staThread = new Thread(() =>
             {
-                dialog.Title = "请选择 Antigravity.exe";
-                dialog.Filter = "Antigravity 主程序 (Antigravity.exe)|Antigravity.exe|可执行文件 (*.exe)|*.exe";
-                if (dialog.ShowDialog() == DialogResult.OK && File.Exists(dialog.FileName))
+                using (var dialog = new OpenFileDialog())
                 {
-                    return dialog.FileName;
+                    dialog.Title = "未在默认位置找到 Antigravity，请选择 Antigravity.exe";
+                    dialog.Filter = "Antigravity 主程序 (Antigravity.exe)|Antigravity.exe|可执行文件 (*.exe)|*.exe";
+                    if (dialog.ShowDialog() == DialogResult.OK && File.Exists(dialog.FileName))
+                    {
+                        selected = dialog.FileName;
+                    }
                 }
-            }
-
-            return null;
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            return selected;
         }
 
         private static string FindFromRegistry()
@@ -705,10 +1051,10 @@ namespace AntigravityHansLauncher
             return s;
         }
 
-        private static bool WaitForProcessExit(string processName, int timeoutMs)
+        private static bool WaitForProcessExit(string processName, int timeoutMs, CancellationToken token)
         {
             var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < timeoutMs)
+            while (sw.ElapsedMilliseconds < timeoutMs && !token.IsCancellationRequested)
             {
                 if (Process.GetProcessesByName(processName).Length == 0) return true;
                 Thread.Sleep(400);

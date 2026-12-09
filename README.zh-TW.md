@@ -17,7 +17,8 @@
 ## 核心特性
 
 - **零改包、零破簽（帳號安全友善）**：不修改、不解包、不替換官方安裝目錄下的 `resources\app.asar` 或任何二進位檔案，完整保留官方數位簽章；僅透過本機 `127.0.0.1:58321` Chrome DevTools Protocol (CDP) 在前端渲染層動態注入 UI 翻譯。
-- **開箱即用單檔案**：內建翻譯腳本與詞庫，編譯產物僅約 `0.6 MB` 的單一 `.exe`，目標電腦無需安裝 Node.js、Python 或 Go，雙擊即可執行。
+- **無黑框靜默守護與處理程序解耦**：採用 Windows GUI 子系統與系統匣圖示執行，雙擊不彈出終端機黑框；透過 Win32 處理程序脫離機制（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`）啟動用戶端，退出系統匣守護**絕不會連帶關閉 Antigravity 用戶端**。
+- **開箱即用單檔案（含專屬圖示）**：內建高畫質多解析度應用程式圖示、翻譯腳本與詞庫，編譯產物僅約 `0.62 MB` 的單一 `.exe`，目標電腦無需安裝 Node.js、Python 或 Go，雙擊即可執行。
 - **跨電腦動態路徑識別**：無任何寫死的使用者名稱或磁碟代號，依序自動定位 `Antigravity.exe`：
   1. 正在執行的 `Antigravity` 處理程序真實路徑；
   2. 系統環境變數目錄（`%LOCALAPPDATA%`、`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%USERPROFILE%`）；
@@ -42,8 +43,9 @@
 1. 前往 [Releases](../../releases/latest) 下載 `Antigravity-Hans-Launcher.exe`。
 2. 建議核對 `SHA256SUMS.txt` 校驗檔案完整性。
 3. **雙擊執行** `Antigravity-Hans-Launcher.exe`：
-   - 若 Antigravity 已開啟但未啟用除錯連接埠，程式會提示並安全關閉後自動以除錯模式重啟；
-   - 保持命令列視窗開啟（可最小化），關閉 Antigravity 後啟動器會自動結束。
+   - 無任何終端機視窗彈出，啟動並完成中文化後會在桌面右下角系統匣顯示專屬圖示；
+   - 若 Antigravity 已開啟但未啟用除錯連接埠，程式會安全關閉現有視窗後自動以除錯模式重啟；
+   - 右鍵點擊系統匣圖示可隨時選擇「退出漢化守護（保留用戶端執行）」，不會影響 Antigravity 正常運作；當 Antigravity 全部關閉後，系統匣守護也會自動結束。
 
 ### 方式二：從原始碼本機編譯（無需額外安裝編譯器）
 

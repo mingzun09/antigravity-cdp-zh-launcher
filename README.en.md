@@ -17,7 +17,8 @@ A single-file, lossless Chinese UI launcher for **Google Antigravity** on Window
 ## Key Features
 
 - **Zero Binary Modification & Signature-Safe**: Never unpacks, patches, or replaces `resources\app.asar` or any official binary. Preserves official digital signatures and localizes the UI purely through the local `127.0.0.1:58321` Chrome DevTools Protocol (CDP) at runtime.
-- **Standalone Single Executable**: Embeds all overlay scripts and dictionaries into a single ~0.6 MB `.exe`. No Node.js, Python, or Go runtime is required on target machines.
+- **Windowless Tray Mode & Process Decoupling**: Compiled as a Windows GUI application with a lightweight system tray icon—zero console window pops up on launch. Launches the client as a fully detached process (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`), so exiting the tray watcher **never closes Antigravity**.
+- **Standalone Single Executable (with Custom Icon)**: Embeds a multi-resolution `.ico` icon, overlay scripts, and dictionaries into a single ~0.62 MB `.exe`. No Node.js, Python, or Go runtime is required on target machines.
 - **Dynamic Cross-PC Path Discovery**: Zero hardcoded usernames or drive letters. Locates `Antigravity.exe` dynamically in order:
   1. Running `Antigravity` process path (`MainModule.FileName`);
   2. Dynamic environment directories (`%LOCALAPPDATA%`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%USERPROFILE%`);
@@ -42,8 +43,9 @@ A single-file, lossless Chinese UI launcher for **Google Antigravity** on Window
 1. Download `Antigravity-Hans-Launcher.exe` from [Releases](../../releases/latest).
 2. Verify its integrity against `SHA256SUMS.txt`.
 3. **Double-click** `Antigravity-Hans-Launcher.exe`:
+   - Runs quietly with a system tray icon (no terminal window);
    - If Antigravity is already running without a debug port, the launcher gracefully closes and relaunches it with `--remote-debugging-port=58321`;
-   - Keep the console window open (you may minimize it); it exits automatically once Antigravity is closed.
+   - Right-click the tray icon to exit the watcher anytime while keeping Antigravity open; once Antigravity exits completely, the tray watcher exits automatically.
 
 ### Option 2: Build from Source (No External Compiler Needed)
 
@@ -61,8 +63,12 @@ Or double-click `build-exe.bat`. The executable and `SHA256SUMS.txt` will be out
 
 ```text
 .
+├── assets/
+│   ├── app.ico                         # Multi-resolution executable & tray icon
+│   ├── app.manifest                    # Windows DPI-awareness & execution manifest
+│   └── generate-icon.ps1               # Offline icon generator script
 ├── src/
-│   └── Program.cs                      # Dynamic path discovery & local CDP injector (C#)
+│   └── Program.cs                      # Windowless tray watcher & local CDP injector (C#)
 ├── resources/
 │   ├── antigravity-hans-overlay.js     # Main UI DOM translation engine & dictionary
 │   └── swarm-overlay.js                # Swarm panel localization script

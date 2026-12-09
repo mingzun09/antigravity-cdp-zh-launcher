@@ -17,7 +17,8 @@
 ## 核心特性
 
 - **零改包、零破签（账号安全友好）**：不修改、不解包、不替换官方安装目录下的 `resources\app.asar` 或任何二进制文件，保持官方数字签名完整；仅通过本地 `127.0.0.1:58321` Chrome DevTools Protocol (CDP) 在前端渲染层动态注入 UI 翻译。
-- **开箱即用单文件**：内置汉化脚本与词库，编译产物仅约 `0.6 MB` 的单个 `.exe`，目标电脑无需安装 Node.js、Python 或 Go，双击即可运行。
+- **无黑框静默守护与进程解耦**：采用 Windows GUI 子系统与系统托盘图标运行，双击不弹出终端黑框；通过 Win32 进程脱离机制（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`）拉起客户端，退出托盘守护**绝不会连带关闭 Antigravity 客户端**。
+- **开箱即用单文件（含专属图标）**：内置高清多分辨率应用图标、汉化脚本与词库，编译产物仅约 `0.62 MB` 的单个 `.exe`，目标电脑无需安装 Node.js、Python 或 Go，双击即可运行。
 - **跨电脑动态路径识别**：无任何硬编码用户名或盘符，自动按以下顺序定位 `Antigravity.exe`：
   1. 正在运行的 `Antigravity` 进程真实路径；
   2. 系统环境变量目录（`%LOCALAPPDATA%`、`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%USERPROFILE%`）；
@@ -42,8 +43,9 @@
 1. 前往 [Releases](../../releases/latest) 下载 `Antigravity-Hans-Launcher.exe`。
 2. 建议核对 `SHA256SUMS.txt` 校验文件完整性。
 3. **双击运行** `Antigravity-Hans-Launcher.exe`：
-   - 若 Antigravity 已打开但未开启调试端口，程序会提示并安全关闭后自动以调试模式重启；
-   - 保持命令行窗口开启（可最小化），关闭 Antigravity 后启动器会自动退出。
+   - 无任何终端窗口弹出，客户端拉起并完成汉化后会在桌面右下角系统托盘显示专属图标；
+   - 若 Antigravity 已打开但未开启调试端口，程序会安全关闭现有窗口后自动以调试模式重启；
+   - 右键点击托盘图标可随时选择「退出汉化守护（保留客户端运行）」，不会影响 Antigravity 正常工作；当 Antigravity 全部关闭后，托盘守护也会自动退出。
 
 ### 方式二：从源码本地编译（无需额外安装编译器）
 
@@ -61,8 +63,12 @@ powershell -ExecutionPolicy Bypass -File .\build-exe.ps1
 
 ```text
 .
+├── assets/
+│   ├── app.ico                         # 多分辨率程序与托盘图标
+│   ├── app.manifest                    # Windows DPI 感知与权限清单
+│   └── generate-icon.ps1               # 图标离线生成脚本
 ├── src/
-│   └── Program.cs                      # C# 动态路径定位与本地 CDP 注入器源码
+│   └── Program.cs                      # C# 无窗口托盘守护与本地 CDP 注入器源码
 ├── resources/
 │   ├── antigravity-hans-overlay.js     # 主界面 DOM 实时翻译引擎与词库
 │   └── swarm-overlay.js                # Swarm 面板翻译脚本

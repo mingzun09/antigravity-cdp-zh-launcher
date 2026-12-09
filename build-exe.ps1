@@ -4,6 +4,9 @@ $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CsFile = Join-Path $RootDir 'src\Program.cs'
 $OverlayMain = Join-Path $RootDir 'resources\antigravity-hans-overlay.js'
 $OverlaySwarm = Join-Path $RootDir 'resources\swarm-overlay.js'
+$IconFile = Join-Path $RootDir 'assets\app.ico'
+$IconGenScript = Join-Path $RootDir 'assets\generate-icon.ps1'
+$ManifestFile = Join-Path $RootDir 'assets\app.manifest'
 $DistDir = Join-Path $RootDir 'dist'
 $OutExe = Join-Path $DistDir 'Antigravity-Hans-Launcher.exe'
 $CscExe = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -13,16 +16,24 @@ if (-not (Test-Path $CscExe)) {
     exit 1
 }
 
+if (-not (Test-Path $IconFile)) {
+    Write-Host "未检测到图标文件，正在自动生成 assets\app.ico..." -ForegroundColor Cyan
+    & powershell -ExecutionPolicy Bypass -File $IconGenScript
+}
+
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 & $CscExe `
     /nologo `
-    /target:exe `
+    /target:winexe `
     /optimize+ `
     /platform:anycpu `
+    "/win32icon:$IconFile" `
+    "/win32manifest:$ManifestFile" `
     "/out:$OutExe" `
     "/reference:System.dll" `
     "/reference:System.Core.dll" `
+    "/reference:System.Drawing.dll" `
     "/reference:System.Web.Extensions.dll" `
     "/reference:System.Windows.Forms.dll" `
     "/resource:$OverlayMain,antigravity-hans-overlay.js" `
